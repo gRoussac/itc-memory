@@ -1,5 +1,7 @@
 //! PostgreSQL operations for structured memory records and their revisions.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction, types::Json};
@@ -28,7 +30,7 @@ pub struct Revision {
     pub links: Vec<Link>,
 }
 
-/// Filters over current memory revisions.
+/// Filters over current revisions or revisions valid on a specific date.
 pub struct Filter {
     /// PostgreSQL web search query.
     pub query: Option<String>,
@@ -180,7 +182,7 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> Result<(), Error> {
     Ok(())
 }
 
-/// Returns matching current revisions with their record bodies.
+/// Returns matching revisions with their record bodies.
 ///
 /// # Errors
 /// Returns an error if the search query fails.
@@ -202,6 +204,52 @@ pub async fn search(pool: &PgPool, filter: &Filter) -> Result<Vec<Value>, Error>
         .fetch_all(pool)
         .await?;
     Ok(unwrap_rows(rows))
+}
+
+/// Identifier of a particular record revision.
+pub type RevisionKey = (Uuid, i32);
+
+/// Loads cached embeddings for the given revisions and model identity.
+///
+/// # Errors
+/// Returns an error if the database query fails.
+pub async fn cached_embeddings(
+    pool: &PgPool,
+    revisions: &[RevisionKey],
+    model_key: &str,
+) -> Result<HashMap<RevisionKey, Vec<f64>>, Error> {
+    let (ids, versions): (Vec<_>, Vec<_>) = revisions.iter().copied().unzip();
+    let rows: Vec<(Uuid, i32, Json<Vec<f64>>)> =
+        sqlx::query_as(query_sql!("personal/cached_embeddings.sql"))
+            .bind(ids)
+            .bind(versions)
+            .bind(model_key)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, version, vector)| ((id, version), vector.0))
+        .collect())
+}
+
+/// Stores a derived embedding without changing the revision's content or timestamps.
+///
+/// # Errors
+/// Returns an error if the database update fails.
+pub async fn cache_embedding(
+    pool: &PgPool,
+    (id, version): RevisionKey,
+    model_key: &str,
+    vector: &[f64],
+) -> Result<(), Error> {
+    sqlx::query(query_sql!("personal/cache_embedding.sql"))
+        .bind(id)
+        .bind(version)
+        .bind(model_key)
+        .bind(Json(vector))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 fn unwrap_rows(rows: Vec<Json<Value>>) -> Vec<Value> {

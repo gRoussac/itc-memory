@@ -4,14 +4,24 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Context, ensure};
+use axum::{
+    Json, Router,
+    extract::State,
+    routing::{get, post},
+};
 use serde_json::{Value, json};
 
 struct TestCli {
     home: PathBuf,
     port: String,
+    embedding_port: Option<u16>,
 }
 
 impl TestCli {
@@ -25,6 +35,7 @@ impl TestCli {
         let cli = Self {
             home: home.into(),
             port,
+            embedding_port: None,
         };
         let migration = cli.call(&["database", "migrate"], None)?;
         ensure!(
@@ -46,6 +57,9 @@ impl TestCli {
             .env("ITC_MEMORY_POSTGRES_DB", "personal_memory")
             .env("ITC_MEMORY_POSTGRES_USER", "personal_memory")
             .env("ITC_MEMORY_POSTGRES_PASSWORD", password.trim());
+        if let Some(port) = self.embedding_port {
+            command.env("ITC_MEMORY_EMBEDDING_PORT", port.to_string());
+        }
         if args.first() != Some(&"database") {
             command.arg("memory");
         }
@@ -71,6 +85,217 @@ impl TestCli {
         );
         Ok(serde_json::from_slice(&output.stdout)?)
     }
+}
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL cluster"]
+fn as_of_returns_the_revision_valid_then() -> anyhow::Result<()> {
+    let cli = TestCli::configured()?;
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let created = cli.json(
+        &["create", "fact"],
+        Some(&json!({
+            "title": "Historical fixture", "body": "works in the first location",
+            "provenance": {"kind": "user_statement"}, "tags": [&tag],
+            "valid_from": "2003-01-01", "valid_until": "2004-01-01"
+        })),
+    )?;
+    let id = created["id"].as_str().context("missing record ID")?;
+    cli.json(
+        &["revise", id, "--version", "1"],
+        Some(&json!({
+            "body": "works in the second location", "valid_from": "2004-01-01", "valid_until": null
+        })),
+    )?;
+
+    let before = cli.json(&["search", "--tag", &tag, "--as-of", "2003-12-31"], None)?;
+    let after = cli.json(&["search", "--tag", &tag, "--as-of", "2004-01-01"], None)?;
+    assert_eq!(before["records"][0]["version"], 1);
+    assert_eq!(before["records"][0]["body"], "works in the first location");
+    assert_eq!(after["records"][0]["version"], 2);
+    assert_eq!(after["records"][0]["body"], "works in the second location");
+    assert_eq!(
+        cli.json(
+            &["context", "Historical fixture", "--as-of", "2003-12-31"],
+            None
+        )?["groups"]["fact"][0]["version"],
+        1
+    );
+    cli.json(
+        &["revise", id, "--version", "2"],
+        Some(&json!({"sensitivity": "restricted"})),
+    )?;
+    assert_eq!(
+        cli.json(&["search", "--tag", &tag, "--as-of", "2003-12-31"], None)?["records"],
+        json!([])
+    );
+    cli.json(&["delete", id, "--confirm"], None)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL cluster"]
+fn query_free_context_balances_categories_under_both_limits() -> anyhow::Result<()> {
+    let cli = TestCli::configured()?;
+    let long = "Large context entry. ".repeat(110);
+    let mut ids = Vec::new();
+    for (kind, body, priority) in [
+        ("task", long.as_str(), 5),
+        ("task", "Short task", 4),
+        ("task", "Another task", 3),
+        ("person", "Contact", 1),
+    ] {
+        let input = json!({"title": kind, "body": body, "priority": priority,
+            "provenance": {"kind": "observation"}, "valid_from": "2001-01-01", "valid_until": "2002-01-01"});
+        let created = cli.json(&["create", kind], Some(&input))?;
+        ids.push(
+            created["id"]
+                .as_str()
+                .context("missing record ID")?
+                .to_owned(),
+        );
+    }
+    let balanced = cli.json(&["context", "--as-of", "2001-12-31", "--limit", "2"], None)?;
+    assert_eq!(balanced["groups"]["person"][0]["body"], "Contact");
+    assert_eq!(balanced["groups"]["task"][0]["body"], long);
+    let tight = cli.json(
+        &[
+            "context",
+            "--as-of",
+            "2001-12-31",
+            "--limit",
+            "2",
+            "--max-bytes",
+            "1400",
+        ],
+        None,
+    )?;
+    assert_eq!(tight["groups"]["person"][0]["body"], "Contact");
+    assert_eq!(tight["groups"]["task"][0]["body"], "Short task");
+    assert_eq!(tight["returned"], 2);
+    assert_eq!(tight["truncated"], true);
+    assert!(serde_json::to_vec_pretty(&tight)?.len() <= 1400);
+    for id in ids {
+        cli.json(&["delete", &id, "--confirm"], None)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct MockEmbeddingModel {
+    documents: AtomicUsize,
+    changed: AtomicBool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated PostgreSQL cluster"]
+async fn semantic_pages_reuse_embeddings_until_revision_or_model_changes() -> anyhow::Result<()> {
+    let model = Arc::new(MockEmbeddingModel::default());
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(|State(model): State<Arc<MockEmbeddingModel>>| async move {
+                let digest = if model.changed.load(Ordering::Relaxed) {
+                    "new-model"
+                } else {
+                    "old-model"
+                };
+                Json(json!({"models": [{"name": "nomic-embed-text:latest", "digest": digest}]}))
+            }),
+        )
+        .route(
+            "/api/embed",
+            post(
+                |State(model): State<Arc<MockEmbeddingModel>>, Json(body): Json<Value>| async move {
+                    let inputs = body["input"].as_array().expect("embedding inputs");
+                    let docs = inputs
+                        .iter()
+                        .filter(|input| {
+                            input
+                                .as_str()
+                                .expect("text")
+                                .starts_with("search_document:")
+                        })
+                        .count();
+                    model.documents.fetch_add(docs, Ordering::Relaxed);
+                    Json(json!({"embeddings": vec![[1.0, 0.0]; inputs.len()]}))
+                },
+            ),
+        )
+        .with_state(Arc::clone(&model));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    tokio::task::spawn_blocking(move || verify_embedding_cache(port, &model)).await??;
+    server.abort();
+    Ok(())
+}
+
+fn verify_embedding_cache(port: u16, model: &MockEmbeddingModel) -> anyhow::Result<()> {
+    let mut cli = TestCli::configured()?;
+    cli.embedding_port = Some(port);
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let mut ids = Vec::new();
+    for title in ["Cache fixture one", "Cache fixture two"] {
+        let created = cli.json(
+            &["create", "fact"],
+            Some(&json!({
+                "title": title, "body": "initial body", "provenance": {"kind": "observation"},
+                "tags": [&tag]
+            })),
+        )?;
+        ids.push(
+            created["id"]
+                .as_str()
+                .context("missing record ID")?
+                .to_owned(),
+        );
+    }
+    let page = cli.json(
+        &[
+            "search", "fixture", "--mode", "semantic", "--tag", &tag, "--limit", "1",
+        ],
+        None,
+    )?;
+    assert_eq!(page["next_offset"], 1);
+    assert_eq!(model.documents.load(Ordering::Relaxed), 2);
+    cli.json(
+        &[
+            "search", "fixture", "--mode", "semantic", "--tag", &tag, "--limit", "1", "--offset",
+            "1",
+        ],
+        None,
+    )?;
+    assert_eq!(model.documents.load(Ordering::Relaxed), 2);
+    assert!(
+        cli.json(&["show", &ids[0]], None)?
+            .get("_embeddings")
+            .is_none()
+    );
+    cli.json(
+        &["revise", &ids[0], "--version", "1"],
+        Some(&json!({"body": "edited body"})),
+    )?;
+    cli.json(
+        &["search", "fixture", "--mode", "semantic", "--tag", &tag],
+        None,
+    )?;
+    assert_eq!(model.documents.load(Ordering::Relaxed), 3);
+    assert!(
+        cli.json(&["history", &ids[0]], None)?[0]
+            .get("_embeddings")
+            .is_none()
+    );
+    model.changed.store(true, Ordering::Relaxed);
+    cli.json(
+        &["search", "fixture", "--mode", "semantic", "--tag", &tag],
+        None,
+    )?;
+    assert_eq!(model.documents.load(Ordering::Relaxed), 5);
+    for id in ids {
+        cli.json(&["delete", &id, "--confirm"], None)?;
+    }
+    Ok(())
 }
 
 #[test]

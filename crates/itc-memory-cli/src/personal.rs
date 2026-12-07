@@ -1,5 +1,6 @@
 //! Commands for maintaining structured memory records.
 
+mod embedding;
 mod record;
 mod retrieval;
 

@@ -1,14 +1,16 @@
-use std::{collections::BTreeMap, env, time::Duration};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, ensure};
 use clap::{Args, ValueEnum};
 use itc_memory_db::personal;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{Kind, Status, Verification, name, record::valid_date, valid_text};
+use super::{
+    Kind, Status, Verification, embedding::semantic_rank, name, record::valid_date, valid_text,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
 enum SearchMode {
@@ -40,7 +42,7 @@ pub struct Filter {
     /// Explicitly include restricted records.
     #[arg(long)]
     include_restricted: bool,
-    /// Keep records valid on this date (YYYY-MM-DD).
+    /// Select the latest revision valid on this date (YYYY-MM-DD).
     #[arg(long)]
     as_of: Option<String>,
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(i64).range(1..=200))]
@@ -56,7 +58,7 @@ pub struct ContextArgs {
     query: Option<String>,
     #[arg(long)]
     kind: Option<Kind>,
-    /// Show records valid on this date (YYYY-MM-DD); defaults to today.
+    /// Select revisions valid on this date (YYYY-MM-DD); otherwise show current context.
     #[arg(long)]
     as_of: Option<String>,
     #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(i64).range(1..=500))]
@@ -99,7 +101,7 @@ pub async fn search(pool: &PgPool, filter: Filter, follow_ups: bool) -> anyhow::
     };
     let mut rows = personal::search(pool, &query).await?;
     if let Some(text) = filter.query.as_deref().filter(|_| semantic) {
-        rows = semantic_rank(text, rows).await?;
+        rows = semantic_rank(pool, text, rows).await?;
         rows = rows
             .into_iter()
             .skip(usize::try_from(offset)?)
@@ -113,55 +115,69 @@ pub async fn search(pool: &PgPool, filter: Filter, follow_ups: bool) -> anyhow::
 
 pub async fn context(pool: &PgPool, args: ContextArgs) -> anyhow::Result<Value> {
     validate_filters(args.query.as_deref(), args.as_of.as_deref())?;
-    let rows = personal::search(
-        pool,
-        &personal::Filter {
-            query: args.query,
-            kind: args.kind.as_ref().map(name),
-            status: Some(name(&Status::Active)),
-            tag: None,
-            include_restricted: false,
-            follow_ups: false,
-            related_to: None,
-            relation: None,
-            verification: None,
-            context: true,
-            as_of: args.as_of,
-            limit: Some(args.limit + 1),
-            offset: 0,
-        },
-    )
-    .await?;
+    let page_size = args.limit + 1;
+    let mut query = personal::Filter {
+        query: args.query,
+        kind: args.kind.as_ref().map(name),
+        status: Some(name(&Status::Active)),
+        tag: None,
+        include_restricted: false,
+        follow_ups: false,
+        related_to: None,
+        relation: None,
+        verification: None,
+        context: true,
+        as_of: args.as_of,
+        limit: Some(page_size),
+        offset: 0,
+    };
     let limit = usize::try_from(args.limit)?;
-    let has_more = rows.len() > limit;
+    let max_bytes = usize::try_from(args.max_bytes)?;
     let mut overview = Overview {
         groups: BTreeMap::new(),
         returned: 0,
         truncated: false,
     };
-    let mut dropped = false;
-    for row in rows.into_iter().take(limit) {
+    'pages: loop {
+        let rows = personal::search(pool, &query).await?;
+        let found = i64::try_from(rows.len())?;
+        for row in rows {
+            if overview.returned == limit {
+                overview.truncated = true;
+                break 'pages;
+            }
+            overview.try_add(row, max_bytes)?;
+        }
+        if found < page_size {
+            break;
+        }
+        query.offset = query.offset.saturating_add(found);
+    }
+    Ok(serde_json::to_value(overview)?)
+}
+
+impl Overview {
+    fn try_add(&mut self, row: Value, max_bytes: usize) -> anyhow::Result<()> {
         let kind = row["kind"]
             .as_str()
             .context("missing record kind")?
             .to_owned();
-        overview.groups.entry(kind.clone()).or_default().push(row);
-        overview.returned += 1;
-        if serde_json::to_vec_pretty(&overview)?.len() > usize::try_from(args.max_bytes)? {
-            let group = overview
+        self.groups.entry(kind.clone()).or_default().push(row);
+        self.returned += 1;
+        if serde_json::to_vec_pretty(self)?.len() > max_bytes {
+            let group = self
                 .groups
                 .get_mut(&kind)
                 .context("missing context group")?;
             group.pop();
             if group.is_empty() {
-                overview.groups.remove(&kind);
+                self.groups.remove(&kind);
             }
-            overview.returned -= 1;
-            dropped = true;
+            self.returned -= 1;
+            self.truncated = true;
         }
+        Ok(())
     }
-    overview.truncated = dropped || has_more;
-    Ok(serde_json::to_value(overview)?)
 }
 
 fn validate_filters(query: Option<&str>, as_of: Option<&str>) -> anyhow::Result<()> {
@@ -174,96 +190,4 @@ fn validate_filters(query: Option<&str>, as_of: Option<&str>) -> anyhow::Result<
         "--as-of must be a valid YYYY-MM-DD date"
     );
     Ok(())
-}
-
-#[derive(Deserialize)]
-struct Embeddings {
-    embeddings: Vec<Vec<f64>>,
-}
-
-async fn semantic_rank(query: &str, rows: Vec<Value>) -> anyhow::Result<Vec<Value>> {
-    if rows.is_empty() {
-        return Ok(rows);
-    }
-    let port = env::var("ITC_MEMORY_EMBEDDING_PORT")
-        .unwrap_or_else(|_| "11434".to_owned())
-        .parse::<u16>()
-        .context("invalid local embedding port")?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()?;
-    let url = format!("http://127.0.0.1:{port}/api/embed");
-    let query_vectors = embed(&client, &url, &[format!("search_query: {query}")]).await?;
-    let mut ranked = Vec::with_capacity(rows.len());
-    for batch in rows.chunks(16) {
-        let texts: Vec<String> = batch
-            .iter()
-            .map(|row| {
-                format!(
-                    "search_document: {}\n{}",
-                    row["title"].as_str().unwrap_or_default(),
-                    row["body"].as_str().unwrap_or_default()
-                )
-            })
-            .collect();
-        let embeddings = embed(&client, &url, &texts).await?;
-        for (row, embedding) in batch.iter().zip(embeddings) {
-            ranked.push((cosine(&query_vectors[0], &embedding)?, row));
-        }
-    }
-    ranked.sort_by(|(left, _), (right, _)| right.total_cmp(left));
-    Ok(ranked
-        .into_iter()
-        .map(|(score, row)| {
-            let mut row = row.clone();
-            row["similarity"] = json!(score);
-            row
-        })
-        .collect())
-}
-
-async fn embed(
-    client: &reqwest::Client,
-    url: &str,
-    texts: &[String],
-) -> anyhow::Result<Vec<Vec<f64>>> {
-    let response: Embeddings = client
-        .post(url)
-        .json(&json!({"model": "nomic-embed-text", "input": texts}))
-        .send()
-        .await
-        .context("connect to local Ollama for semantic search")?
-        .error_for_status()
-        .context(
-            "local Ollama rejected the embedding request; check that nomic-embed-text is installed",
-        )?
-        .json()
-        .await
-        .context("decode local embedding response")?;
-    ensure!(
-        response.embeddings.len() == texts.len(),
-        "embedding service returned the wrong number of vectors"
-    );
-    Ok(response.embeddings)
-}
-
-fn cosine(left: &[f64], right: &[f64]) -> anyhow::Result<f64> {
-    ensure!(
-        !left.is_empty() && left.len() == right.len(),
-        "embedding dimensions do not match"
-    );
-    let (mut dot, mut left_squared, mut right_squared) = (0., 0., 0.);
-    for (&a, &b) in left.iter().zip(right) {
-        dot = a.mul_add(b, dot);
-        left_squared = a.mul_add(a, left_squared);
-        right_squared = b.mul_add(b, right_squared);
-    }
-    let score = dot / (left_squared.sqrt() * right_squared.sqrt());
-    ensure!(
-        score.is_finite(),
-        "embedding service returned an invalid vector"
-    );
-    Ok(score.clamp(-1., 1.))
 }
