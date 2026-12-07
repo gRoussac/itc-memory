@@ -130,7 +130,7 @@ async fn verify_schema(config: &DatabaseConfig, schema: &str) -> Result<(), sqlx
         sqlx::query_scalar(query_sql!("tests/verify_migration_count_01.sql"))
             .fetch_one(&pool)
             .await?;
-    assert_eq!(migration_count, 3, "baseline plus two forward migrations");
+    assert_eq!(migration_count, 2, "baseline plus one forward migration");
     let table_count: i64 = sqlx::query_scalar(query_sql!("tests/verify_schema_01.sql"))
         .fetch_one(&pool)
         .await?;

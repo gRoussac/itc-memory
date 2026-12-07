@@ -16,6 +16,7 @@ itc-memory-core = { path = "../itc-memory-core" }
 itc-memory-db = { path = "../itc-memory-db" }
 itc-memory-index = { path = "../itc-memory-index" }
 itc-memory-model = { path = "../itc-memory-model" }
+reqwest.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

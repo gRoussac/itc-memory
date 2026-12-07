@@ -1114,6 +1114,7 @@ dependencies = [
  "itc-memory-db",
  "itc-memory-index",
  "itc-memory-model",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
