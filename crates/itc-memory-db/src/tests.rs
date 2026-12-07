@@ -130,12 +130,12 @@ async fn verify_schema(config: &DatabaseConfig, schema: &str) -> Result<(), sqlx
         sqlx::query_scalar(query_sql!("tests/verify_migration_count_01.sql"))
             .fetch_one(&pool)
             .await?;
-    assert_eq!(migration_count, 2, "baseline plus one forward migration");
+    assert_eq!(migration_count, 3, "baseline plus two forward migrations");
     let table_count: i64 = sqlx::query_scalar(query_sql!("tests/verify_schema_01.sql"))
         .fetch_one(&pool)
         .await?;
-    // Twenty-three domain tables plus SQLx's migration ledger live in this schema.
-    assert_eq!(table_count, 24);
+    // Twenty-six domain tables, one view, and SQLx's migration ledger.
+    assert_eq!(table_count, 28);
 
     let project_id = Uuid::new_v4();
     sqlx::query(query_sql!("tests/verify_schema_02.sql"))
@@ -418,7 +418,7 @@ async fn verify_retrieval(pool: &PgPool, project_id: Uuid) -> Result<(), sqlx::E
         &ModelInferenceInput {
             task_profile_id: Some("rust-reviewer".to_owned()),
             model_id: "qwen-rust".to_owned(),
-            provider_id: "ollama-debby".to_owned(),
+            provider_id: "ollama-lan".to_owned(),
             provider_kind: "ollama".to_owned(),
             provider_model_id: "qwen3-coder:30b".to_owned(),
             hosted: false,

@@ -1,0 +1,15 @@
+{
+  "servers": {
+    "personal-memory": {
+      "type": "stdio",
+      "command": "ssh",
+      "args": [
+        "-T",
+        "-o", "BatchMode=yes",
+        "-o", "ClearAllForwardings=yes",
+        "personal-memory-host",
+        "exec \"$HOME/.cargo/bin/itc-memory-mcp\""
+      ]
+    }
+  }
+}

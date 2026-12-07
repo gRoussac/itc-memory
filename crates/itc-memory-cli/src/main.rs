@@ -1,5 +1,7 @@
 //! Command-line entry point for itc-memory.
 
+mod personal;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -29,6 +31,11 @@ struct Cli {
 /// CLI operations.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Store and retrieve memory records.
+    Memory {
+        #[command(subcommand)]
+        command: personal::Command,
+    },
     /// Operate on the canonical PostgreSQL schema.
     Database {
         #[command(subcommand)]
@@ -601,6 +608,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("connect to PostgreSQL")?;
     match cli.command {
+        Command::Memory { command } => personal::run(&pool, command).await?,
         Command::Database {
             command: DatabaseCommand::Migrate,
         } => {

@@ -1,0 +1,6 @@
+SELECT data || jsonb_build_object(
+    'id', id, 'kind', kind, 'created_at', created_at, 'version', version,
+    'current', current, 'changed_at', changed_at, 'event_on', event_on,
+    'due_on', due_on, 'links', links)
+FROM personal_history
+ORDER BY id, version

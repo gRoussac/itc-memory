@@ -1,0 +1,27 @@
+name: personal-memory
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    stop_grace_period: 2m
+    ports:
+      - "127.0.0.1:${PERSONAL_MEMORY_PORT:-6432}:5432"
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: personal_admin
+      POSTGRES_PASSWORD: ${PERSONAL_ADMIN_PASSWORD:?run scripts/personal-db.sh init}
+      PERSONAL_APP_PASSWORD: ${PERSONAL_APP_PASSWORD:?run scripts/personal-db.sh init}
+    volumes:
+      - type: bind
+        source: ${PERSONAL_MEMORY_DATA:-../postgres/data}
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: false
+      - ./personal-init.sh:/docker-entrypoint-initdb.d/personal-init.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$PERSONAL_APP_PASSWORD\" psql -h 127.0.0.1 -U personal_memory -d personal_memory -Atqc 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 30s

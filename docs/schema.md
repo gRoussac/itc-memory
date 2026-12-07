@@ -6,7 +6,7 @@ The schema is defined by SQLx migration files in `crates/itc-memory-db/migration
 
 Source documents retain checkout location and path. Revisions retain content hashes, Git revision when known, discovery time, and current state. Freshness distinguishes current, stale, historical, temporary, duplicate, and superseded material; duplicate and superseded documents retain links to their canonical or replacement documents where known. Derived chunks, Rust symbols, Cargo dependencies, and local worktree changes are rebuildable from source. Decisions, conventions, checkpoints, sessions, and tasks retain structured provenance JSON. Indexing runs and their failure records retain counts, status, operation, path, and error detail.
 
-Repository identity is the canonical remote where available; individual checkouts are `repository_locations`. Thus `/opt2` and `/opt3` copies of one remote are one repository while retaining machine-specific state.
+Repository identity is the canonical remote where available. Copies of one remote are one repository with separate `repository_locations` that retain machine-specific state.
 
 ## Workflow continuity
 

@@ -6,6 +6,7 @@ macro_rules! query_sql {
     };
 }
 
+pub mod personal;
 mod scope;
 mod workflow;
 

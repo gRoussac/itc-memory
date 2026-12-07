@@ -76,3 +76,5 @@ itc-memory context build https-github-com-interchouette-itc-itc-memory --task "H
 ## MCP integrations
 
 The MCP server exposes one CLI-discovery tool over stdio or authenticated, loopback-only Streamable HTTP. See [MCP setup](docs/mcp.md) and the included [VS Code](.vscode/mcp.json) and [Cursor](.cursor/mcp.json) configurations.
+
+For an independent personal instance, see [personal memory setup](docs/personal-memory.md).
