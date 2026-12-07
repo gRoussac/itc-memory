@@ -1,15 +1,14 @@
 {
   "servers": {
+    "itc-memory": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["${workspaceFolder}/scripts/itc-memory-mcp.sh"]
+    },
     "personal-memory": {
       "type": "stdio",
-      "command": "ssh",
-      "args": [
-        "-T",
-        "-o", "BatchMode=yes",
-        "-o", "ClearAllForwardings=yes",
-        "personal-memory-host",
-        "exec \"$HOME/.cargo/bin/itc-memory-mcp\""
-      ]
+      "command": "bash",
+      "args": ["${workspaceFolder}/scripts/itc-memory-mcp-ssh.sh"]
     }
   }
 }
