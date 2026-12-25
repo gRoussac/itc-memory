@@ -4,7 +4,10 @@ mod embedding;
 mod record;
 mod retrieval;
 
-use std::io::{self, Write};
+use std::{
+    collections::HashSet,
+    io::{self, Write},
+};
 
 use anyhow::ensure;
 use clap::{Subcommand, ValueEnum};
@@ -89,8 +92,21 @@ pub async fn run(pool: &PgPool, command: Command) -> anyhow::Result<()> {
     let result = match command {
         Command::Create { kind } => {
             let input = record::read_object()?;
-            let id = personal::create(pool, &name(&kind), &record::revision(input)?).await?;
-            json!({"id": id, "version": 1})
+            let revision = record::revision(input)?;
+            let duplicates =
+                find_possible_duplicates(pool, revision.data["title"].as_str().unwrap_or_default())
+                    .await?;
+            let id = personal::create(pool, &name(&kind), &revision).await?;
+            if duplicates.is_empty() {
+                json!({"id": id, "version": 1})
+            } else {
+                json!({
+                    "id": id,
+                    "version": 1,
+                    "possible_duplicates": duplicates,
+                    "hint": "Similar active records exist; consider revising or superseding one instead."
+                })
+            }
         }
         Command::Revise { id, version } => {
             let patch = record::read_object()?;
@@ -121,6 +137,94 @@ pub async fn run(pool: &PgPool, command: Command) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn title_tokens(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|token| token.len() >= 3)
+        .collect()
+}
+
+fn titles_overlap(left: &str, right: &str) -> bool {
+    let left_norm = left.trim().to_lowercase();
+    let right_norm = right.trim().to_lowercase();
+    if left_norm.is_empty() || right_norm.is_empty() {
+        return false;
+    }
+    if left_norm == right_norm {
+        return true;
+    }
+    let a = title_tokens(&left_norm);
+    let b = title_tokens(&right_norm);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let shared = a.intersection(&b).count();
+    let min_len = a.len().min(b.len());
+    shared * 5 >= min_len * 3
+}
+
+fn duplicate_query(title: &str) -> Option<String> {
+    let mut seen = HashSet::new();
+    let tokens: Vec<_> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|token| token.len() >= 3 && seen.insert(token.clone()))
+        .take(8)
+        .collect();
+    (!tokens.is_empty()).then(|| tokens.join(" or "))
+}
+
+async fn find_possible_duplicates(pool: &PgPool, title: &str) -> anyhow::Result<Vec<Value>> {
+    // Titles without tokens of 3+ characters (e.g. "AI") skip the lexical
+    // lookup and scan active records so exact-title matches are still found.
+    let query = duplicate_query(title);
+    let exact_only = query.is_none();
+    if exact_only && title.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = personal::search(
+        pool,
+        &personal::Filter {
+            query,
+            kind: None,
+            status: Some(name(&Status::Active)),
+            tag: None,
+            include_restricted: false,
+            follow_ups: false,
+            related_to: None,
+            relation: None,
+            verification: None,
+            context: false,
+            as_of: None,
+            limit: if exact_only { None } else { Some(10) },
+            offset: 0,
+        },
+    )
+    .await?;
+    let wanted = title.trim().to_lowercase();
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            row["title"].as_str().is_some_and(|existing| {
+                if exact_only {
+                    existing.trim().to_lowercase() == wanted
+                } else {
+                    titles_overlap(title, existing)
+                }
+            })
+        })
+        .take(3)
+        .map(|row| {
+            json!({
+                "id": row["id"],
+                "version": row["version"],
+                "kind": row["kind"],
+                "title": row["title"]
+            })
+        })
+        .collect())
+}
+
 fn name(value: &impl ValueEnum) -> String {
     value
         .to_possible_value()
@@ -131,4 +235,35 @@ fn name(value: &impl ValueEnum) -> String {
 
 fn valid_text(value: &str, max_bytes: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max_bytes && !value.contains('\0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_overlap_matches_exact_and_similar_titles() {
+        assert!(titles_overlap("Bike maintenance", "bike maintenance"));
+        assert!(titles_overlap(
+            "Bike tire maintenance",
+            "Bike tire maintenance notes"
+        ));
+        assert!(!titles_overlap("Bike maintenance", "Cooking dinner"));
+    }
+
+    #[test]
+    fn duplicate_query_joins_distinct_tokens_with_or() {
+        assert_eq!(
+            duplicate_query("My Bike bike maintenance!"),
+            Some("bike or maintenance".to_owned())
+        );
+        assert_eq!(duplicate_query("a b"), None);
+        assert_eq!(duplicate_query("AI"), None);
+    }
+
+    #[test]
+    fn titles_overlap_matches_short_exact_titles_case_insensitively() {
+        assert!(titles_overlap("AI", " ai "));
+        assert!(!titles_overlap("AI", "AI notes"));
+    }
 }

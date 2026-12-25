@@ -18,10 +18,11 @@ enum Sensitivity {
     Restricted,
 }
 
-#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum SourceKind {
     UserStatement,
+    #[default]
     Conversation,
     Document,
     Observation,
@@ -29,9 +30,10 @@ enum SourceKind {
     Legacy,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Provenance {
+    #[serde(default)]
     kind: SourceKind,
     reference: Option<String>,
     note: Option<String>,
@@ -42,6 +44,7 @@ struct Provenance {
 struct Record {
     title: String,
     body: String,
+    #[serde(default)]
     provenance: Provenance,
     #[serde(default)]
     verification: Verification,
@@ -207,4 +210,51 @@ pub fn valid_date(value: &str) -> bool {
         _ => 0,
     };
     year > 0 && (1..=days).contains(&day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => panic!("expected object"),
+        }
+    }
+
+    #[test]
+    fn minimal_record_applies_soft_defaults() -> anyhow::Result<()> {
+        let rev = revision(object(json!({
+            "title": "Minimal note",
+            "body": "Remember to buy coffee beans"
+        })))?;
+        assert_eq!(rev.data["provenance"]["kind"], "conversation");
+        assert_eq!(rev.data["status"], "active");
+        assert_eq!(rev.data["verification"], "unverified");
+        assert_eq!(rev.data["sensitivity"], "private");
+        Ok(())
+    }
+
+    #[test]
+    fn partial_provenance_defaults_kind_to_conversation() -> anyhow::Result<()> {
+        let rev = revision(object(json!({
+            "title": "Chat note",
+            "body": "Details from today",
+            "provenance": {"note": "mentioned in chat"}
+        })))?;
+        assert_eq!(rev.data["provenance"]["kind"], "conversation");
+        assert_eq!(rev.data["provenance"]["note"], "mentioned in chat");
+        Ok(())
+    }
+
+    #[test]
+    fn ai_inference_still_requires_matching_verification() {
+        let err = revision(object(json!({
+            "title": "Guess",
+            "body": "Maybe true",
+            "provenance": {"kind": "ai_inference"}
+        })));
+        assert!(err.is_err());
+    }
 }
