@@ -559,3 +559,57 @@ fn verify_hybrid_search(port: u16) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an isolated PostgreSQL cluster"]
+fn minimal_create_applies_defaults_and_reports_duplicates() -> anyhow::Result<()> {
+    let cli = TestCli::configured()?;
+    // UUID-only title: shares no tokens with records left by earlier runs.
+    let title = uuid::Uuid::new_v4().simple().to_string();
+    let first = cli.json(
+        &["create", "fact"],
+        Some(&json!({"title": title, "body": "Coffee grinder: grind fine for espresso"})),
+    )?;
+    let first_id = first["id"].as_str().context("missing first ID")?;
+    assert!(first.get("possible_duplicates").is_none());
+
+    let shown = cli.json(&["show", first_id], None)?;
+    assert_eq!(shown["provenance"]["kind"], "conversation");
+    assert_eq!(shown["status"], "active");
+    assert_eq!(shown["verification"], "unverified");
+    assert_eq!(shown["sensitivity"], "private");
+
+    let second = cli.json(
+        &["create", "fact"],
+        Some(&json!({"title": title, "body": "Updated grinder note"})),
+    )?;
+    let second_id = second["id"].as_str().context("missing second ID")?;
+    let dups = second["possible_duplicates"]
+        .as_array()
+        .context("expected possible_duplicates array")?;
+    assert!(dups.iter().any(|row| row["id"] == first_id));
+    assert_eq!(dups[0]["version"], 1);
+    assert!(second["hint"].as_str().is_some());
+
+    // Short titles have no tokens of 3+ characters; exact matches still count.
+    let short_title = uuid::Uuid::new_v4().simple().to_string()[..2].to_owned();
+    let short_first = cli.json(
+        &["create", "fact"],
+        Some(&json!({"title": short_title, "body": "Short title duplicate check"})),
+    )?;
+    let short_first_id = short_first["id"].as_str().context("missing short ID")?;
+    let short_second = cli.json(
+        &["create", "fact"],
+        Some(&json!({"title": short_title.to_lowercase(), "body": "Same short title"})),
+    )?;
+    let short_second_id = short_second["id"].as_str().context("missing short ID")?;
+    let short_dups = short_second["possible_duplicates"]
+        .as_array()
+        .context("expected possible_duplicates for short exact title")?;
+    assert!(short_dups.iter().any(|row| row["id"] == short_first_id));
+
+    for id in [first_id, second_id, short_first_id, short_second_id] {
+        cli.json(&["delete", id, "--confirm"], None)?;
+    }
+    Ok(())
+}
