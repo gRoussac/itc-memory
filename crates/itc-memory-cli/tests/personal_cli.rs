@@ -470,10 +470,11 @@ fn semantic_search_ranks_related_meanings() -> anyhow::Result<()> {
 #[ignore = "requires an isolated PostgreSQL cluster"]
 fn minimal_create_applies_defaults_and_reports_duplicates() -> anyhow::Result<()> {
     let cli = TestCli::configured()?;
-    let title = format!("Coffee grinder {}", uuid::Uuid::new_v4().simple());
+    // UUID-only title: shares no tokens with records left by earlier runs.
+    let title = uuid::Uuid::new_v4().simple().to_string();
     let first = cli.json(
         &["create", "fact"],
-        Some(&json!({"title": title, "body": "Grind fine for espresso"})),
+        Some(&json!({"title": title, "body": "Coffee grinder: grind fine for espresso"})),
     )?;
     let first_id = first["id"].as_str().context("missing first ID")?;
     assert!(first.get("possible_duplicates").is_none());
@@ -496,7 +497,24 @@ fn minimal_create_applies_defaults_and_reports_duplicates() -> anyhow::Result<()
     assert_eq!(dups[0]["version"], 1);
     assert!(second["hint"].as_str().is_some());
 
-    for id in [first_id, second_id] {
+    // Short titles have no tokens of 3+ characters; exact matches still count.
+    let short_title = uuid::Uuid::new_v4().simple().to_string()[..2].to_owned();
+    let short_first = cli.json(
+        &["create", "fact"],
+        Some(&json!({"title": short_title, "body": "Short title duplicate check"})),
+    )?;
+    let short_first_id = short_first["id"].as_str().context("missing short ID")?;
+    let short_second = cli.json(
+        &["create", "fact"],
+        Some(&json!({"title": short_title.to_lowercase(), "body": "Same short title"})),
+    )?;
+    let short_second_id = short_second["id"].as_str().context("missing short ID")?;
+    let short_dups = short_second["possible_duplicates"]
+        .as_array()
+        .context("expected possible_duplicates for short exact title")?;
+    assert!(short_dups.iter().any(|row| row["id"] == short_first_id));
+
+    for id in [first_id, second_id, short_first_id, short_second_id] {
         cli.json(&["delete", id, "--confirm"], None)?;
     }
     Ok(())
