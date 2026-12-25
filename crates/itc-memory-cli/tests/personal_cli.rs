@@ -466,6 +466,100 @@ fn semantic_search_ranks_related_meanings() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated PostgreSQL cluster"]
+async fn hybrid_search_fuses_signals_and_falls_back_to_lexical() -> anyhow::Result<()> {
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(|| async {
+                Json(
+                    json!({"models": [{"name": "nomic-embed-text:latest", "digest": "hybrid-v1"}]}),
+                )
+            }),
+        )
+        .route(
+            "/api/embed",
+            post(|Json(body): Json<Value>| async move {
+                let inputs = body["input"].as_array().expect("embedding inputs");
+                let vectors: Vec<[f64; 2]> = inputs
+                    .iter()
+                    .map(|input| {
+                        let text = input.as_str().expect("text");
+                        if text.starts_with("search_query:") || text.contains("matching vector") {
+                            [1.0, 0.0]
+                        } else {
+                            [0.0, 1.0]
+                        }
+                    })
+                    .collect();
+                Json(json!({"embeddings": vectors}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    tokio::task::spawn_blocking(move || verify_hybrid_search(port)).await??;
+    server.abort();
+    Ok(())
+}
+
+fn verify_hybrid_search(port: u16) -> anyhow::Result<()> {
+    let mut cli = TestCli::configured()?;
+    cli.embedding_port = Some(port);
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let keyword = format!("hybkw{}", uuid::Uuid::new_v4().simple());
+    let mut ids = Vec::new();
+    for (title, body) in [
+        ("Lexical only", format!("{keyword} unrelated notes")),
+        ("Semantic only", "matching vector content".to_owned()),
+        ("Both signals", format!("{keyword} matching vector")),
+    ] {
+        let created = cli.json(
+            &["create", "fact"],
+            Some(&json!({
+                "title": title, "body": body, "provenance": {"kind": "observation"},
+                "tags": [&tag]
+            })),
+        )?;
+        ids.push(created["id"].as_str().context("missing ID")?.to_owned());
+    }
+    let hybrid = cli.json(&["search", &keyword, "--tag", &tag], None)?;
+    assert_eq!(hybrid["mode_used"], "hybrid");
+    assert_eq!(hybrid["records"][0]["id"], ids[2]);
+    assert!(
+        hybrid["records"]
+            .as_array()
+            .context("records")?
+            .iter()
+            .any(|row| row["id"] == ids[1])
+    );
+
+    // Point at an unused port to verify graceful lexical fallback vs strict semantic error.
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let closed_port = closed_listener.local_addr()?.port();
+    drop(closed_listener);
+    cli.embedding_port = Some(closed_port);
+
+    let fallback = cli.json(&["search", &keyword, "--tag", &tag], None)?;
+    assert_eq!(fallback["mode_used"], "lexical_fallback");
+    assert_eq!(fallback["records"].as_array().context("records")?.len(), 2);
+
+    assert!(
+        !cli.call(
+            &["search", &keyword, "--mode", "semantic", "--tag", &tag],
+            None
+        )?
+        .status
+        .success()
+    );
+
+    for id in ids {
+        cli.json(&["delete", &id, "--confirm"], None)?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an isolated PostgreSQL cluster"]
 fn minimal_create_applies_defaults_and_reports_duplicates() -> anyhow::Result<()> {

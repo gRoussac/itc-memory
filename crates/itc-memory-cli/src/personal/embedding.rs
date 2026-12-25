@@ -37,6 +37,7 @@ impl Ollama {
             .parse::<u16>()
             .context("invalid local embedding port")?;
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
