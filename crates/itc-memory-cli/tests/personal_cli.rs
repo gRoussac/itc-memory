@@ -451,7 +451,10 @@ fn semantic_search_ranks_related_meanings() -> anyhow::Result<()> {
         let created = cli.json(&["create", "fact"], Some(&input))?;
         ids.push(created["id"].as_str().context("missing ID")?.to_owned());
     }
-    let lexical = cli.json(&["search", "automobile", "--tag", &tag], None)?;
+    let lexical = cli.json(
+        &["search", "automobile", "--mode", "lexical", "--tag", &tag],
+        None,
+    )?;
     assert_eq!(lexical["records"], json!([]));
     let semantic = cli.json(
         &["search", "automobile", "--mode", "semantic", "--tag", &tag],
