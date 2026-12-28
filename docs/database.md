@@ -10,7 +10,7 @@ make db-status
 make db-shell
 ```
 
-The service is PostgreSQL 18 on `127.0.0.1:${ITC_MEMORY_POSTGRES_PORT}` (default `6432`) and persists data in `postgres/data/`. No data directory is committed to Git. PostgreSQL still listens on port `5432` inside the container.
+The service is PostgreSQL 19 on `127.0.0.1:${ITC_MEMORY_POSTGRES_PORT}` (default `6432`) and persists data in `postgres/data/`. No data directory is committed to Git. PostgreSQL still listens on port `5432` inside the container.
 
 Use `make db-down` to stop the container. It preserves the host data directory. `make db-up` starts the same service again. `make db-logs` follows logs.
 

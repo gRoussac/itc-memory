@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: itc-memory-postgres
     restart: unless-stopped
     ports:
@@ -10,7 +10,7 @@ services:
       POSTGRES_USER: ${ITC_MEMORY_POSTGRES_USER}
       POSTGRES_PASSWORD: ${ITC_MEMORY_POSTGRES_PASSWORD}
     volumes:
-      # PostgreSQL 18 stores its cluster in a versioned child directory.
+      # PostgreSQL 18 and later store their cluster in a versioned child directory.
       - ./postgres/data:/var/lib/postgresql
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']

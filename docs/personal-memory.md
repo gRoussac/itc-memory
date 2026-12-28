@@ -16,7 +16,7 @@ itc-memory database migrate
 itc-memory database status
 ```
 
-`init` keeps existing passwords and creates missing ones in `~/.config/personal-memory` with private permissions. It creates the standard CLI configuration at `~/.config/itc-memory/.env` if absent. PostgreSQL uses the operator credentials when it initializes a fresh cluster. Changing files alone does not rotate existing roles. Back up before upgrades. See `scripts/personal-db.sh status` for container health. If Docker Hub is unavailable, transfer the matching `postgres:18-alpine` image from a machine that has it with `docker image save` and `docker image load` over SSH.
+`init` keeps existing passwords and creates missing ones in `~/.config/personal-memory` with private permissions. It creates the standard CLI configuration at `~/.config/itc-memory/.env` if absent. PostgreSQL uses the operator credentials when it initializes a fresh cluster. Changing files alone does not rotate existing roles. Back up before upgrades. See `scripts/personal-db.sh status` for container health. If Docker Hub is unavailable, transfer the matching `postgres:19-alpine` image from a machine that has it with `docker image save` and `docker image load` over SSH.
 
 ## Work with records
 
